@@ -1,0 +1,8 @@
+sections: [hero]
+hero:
+  align: center
+  lead: 关于 Lance 文件、表与索引实现的个人学习笔记。
+  actions:
+    - label: 浏览笔记目录
+      url: notes/
+      style: primary
