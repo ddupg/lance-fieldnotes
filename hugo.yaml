@@ -1,0 +1,32 @@
+baseURL: https://ddupg.github.io/lance-fieldnotes/
+title: lance-fieldnotes
+theme: oink
+defaultContentLanguage: zh
+languages:
+  zh:
+    label: 简体中文
+    locale: zh-CN
+    hasCJKLanguage: true
+
+markup:
+  goldmark:
+    renderer:
+      unsafe: true
+    parser:
+      attribute:
+        block: true
+      wrapStandAloneImageWithinParagraph: false
+  highlight:
+    noClasses: false
+
+outputs:
+  home: [HTML, markdown, LLMS, NAVJSON]
+  section: [HTML, markdown]
+  page: [HTML, markdown]
+
+params:
+  description: 关于 Lance 文件、表与索引实现的个人学习笔记。
+  github_repo: https://github.com/ddupg/lance-fieldnotes
+  offline_search: true
+  ui:
+    section_index: cards
