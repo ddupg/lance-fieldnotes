@@ -91,51 +91,55 @@ notes.lance/_indices/<UUID>/
 
 单个 token 查询用的评分方法叫 **BM25**。这张表共 4 篇文档、9 个 token，平均每篇 2.25 个 token，`shared` 出现在其中 2 篇。两篇文档里，`shared` 的稀有程度相同。id 3 的 `freq` 为 2、文档长度为 3，得 **0.871385**。id 1 的 `freq` 为 1、文档长度为 2，得 **0.726154**。短语查询需要 `positions`，建索引时用 `with_position` 保存这项信息。
 
-## 倒排列表的分块编码
+## 倒排列表的分块
 
-仍看 partition 1 里的 `shared`。这条 posting 是 `(doc_id=1, freq=2)`。`_posting` 这一行只有一个块，包含下面六个字节。`positions` 单独存放。
+前面用 `shared` 的 `token_id=2` 找到了 `part_1_invert.lance` 的第三行。这一行的 `_posting` 存着 `shared` 的 posting list。
 
-| 这个块的字节（十六进制） | 表示什么 |
-|---|---|
-| `8e fe 66 3f` | 块头。按当前 partition 的统计量算出的块内最高分，存成 4 字节浮点数。跨 partition 查询使用整体统计量时，会按查询的打分方式另取上界 |
-| `01` | 这块中第一个命中的 `doc_id` 是 1 |
-| `02` | 这篇文档中，`shared` 出现 2 次 |
+`_posting` 的类型是 `List<LargeBinary>`。Lance 把一组 posting 放在一个 **posting block** 里，每个 `LargeBinary` 存的是一个 posting block 编码后的字节串。
 
-常见 token 的 posting list 可能很长。Lance 按命中文档数把列表分块压缩，查找时能逐块解码。这份索引每满 128 篇为一整块。`shared` 在 partition 1 只命中一篇，所以眼前看到的是不足一块的**尾块**。在这份索引用的 V2 格式里，尾块先存各 `doc_id`，再存对应的 `freq`。第一个编号直接写，后续编号只写与前一个的差。这些数按大小使用不同的字节数，像 1 和 2 都只占一个字节。`positions` 单独解码出 `[0, 1]`，单个 token 查询可以跳过这一步。
+每行的 `_length` 记录整个 posting list 有多少条，文件元数据里的 `posting_block_size` 规定一个 posting block 能装多少条。假设 `shared` 的 posting list 增长到 259 条，按 128 条来分。装满 128 条的是 **full block**，最后不足 128 条的是 **tail block**。
 
-## 索引版本与 posting 版本
+![在同一个 partition 里，竖着是不同 token。沿 shared 这一行横向展开，259 条 posting 分成两个 128 条的 full block 和一个 3 条的 tail block。下方展示四行表中 shared 的一条 posting 及其编码后的六个字节。](posting-block-encoding.excalidraw.svg)
 
-`v15.0.0` 是本文使用的 **Lance 软件版本**。打开这张表的索引，还有两个值都等于 2 的版本号。要区分它们，沿着打开索引的顺序读。
+读取时，259 除以 128，商是 2，余数是 3，对应两个 full block 和一个装 3 条的 tail block。
 
-| 位置 | 本例中的值 | 用途 |
-|---|---|---|
-| 表的 manifest（快照清单）中的索引条目 | `index_version = 2` | 判断当前读取端是否支持这份索引的整体布局 |
-| 同一条目的 FTS 详情 | `posting_format_version = 2` | 让查询规划器根据倒排格式选择执行路径 |
-| `metadata.lance` | `token_set_format=fst`、`format_version=2`、`posting_block_size=128` | 打开索引时确定词典格式、posting 格式和块大小 |
-| `part_1_invert.lance` | `format_version=2`、`posting_tail_codec=varint_delta_v1` | 按这个 partition 的编码规则解读上一节的六个字节 |
+### Posting 编码
 
-`varint_delta_v1` 是尾块编码的名字，用它的这个 posting 文件是 **V2**。如果回头去 `metadata.lance` 的 `params` JSON 里找版本，会发现里面只有分词与布局设置。创建索引时可以用参数 `format_version` 指定目标，写完后，实际选用的版本记录在独立的 `format_version` 元数据项中。
+Posting 编码把一个 posting block 里各条 posting 的 `doc_id` 和 `freq` 写成紧凑的字节串，减少索引占用的空间和查询要读的数据量。查询时再将需要的 posting block 解码，恢复每条 posting 的 `doc_id` 和 `freq`。
 
-### 文档粒度与词典格式
+同一个 posting block 里的 `doc_id` 按从小到大排列，可以先记下第一个 `doc_id`，后面的只存与前一个的差值。比如 `256、259、260`，从 `256` 出发，加 `3` 得到 `259`，再加 `1` 就能得到 `260`。这组数字在 full block 和 tail block 里的写法不同。
 
-如果是在普通文本列上新建索引，Lance 15.0.0 默认写 FST 词典，索引版本跟随选定的 posting 版本，所以这四行文本的索引是 **2 / 2**。索引布局也取决于“什么算一篇文档”。如果索引建在列表元素上，每个元素可以单独作为文档，就要记录它在表行中的位置。读取端必须能把一个命中定位到行内的具体元素，因此这种布局使用索引版本 3。`freq` 和 `positions` 仍然可以按 V2 编码。这个组合就是 **索引版本 3 / posting 版本 2**。
+- **full block 用 bit packing（按位压缩）**。同一个 full block 里的差值使用相同的位宽。如果最大的差值是 `3`，那么 `3` 和 `1` 都只需 `2` 位，存放时可以把这些位接起来。`freq` 单独选位宽。固定数量的等宽整数可以批量解码。
+- **V2 的 tail block 用 `varint`（变长整数）**。先写第一个 `doc_id` 和后续差值，再逐个写 `freq`。每个字节用低 7 位存数值的一部分，最高位标记这个数还有没有下一个字节。差值 `3` 和 `1` 分别写成 `03` 和 `01`，更大的数可以用多个字节。
 
-还会遇到另一种组合。对于按行建的旧索引，使用 Arrow 词典且 posting 为 V1 或 V2 时，`InvertedIndex::index_version()` 返回 **0**。因此 **索引版本 0 / posting 版本 2** 也是有意义的。这里的 0 是早期索引布局的兼容编号，posting 编码从 V1 算起。v15 的索引框架先检查索引版本，超出支持上限的索引会从可用索引里排除。
+回到开头的四行表。`shared` 在 partition 1 只有一条 posting `(doc_id=1, freq=2)`，因此 `_posting` 里只有一个 tail block。它的六个字节是 `8e fe 66 3f | 01 | 02`，依次是 **block max score**、`doc_id=1` 和 `freq=2`。前 4 字节是在建索引时算出的最高分，用来辅助判断能否跳过这个 posting block。`positions` 的 `[0, 1]` 存在另一列。
 
 ### Posting 格式 V1、V2、V3
 
-假设把 `(doc_id=1, freq=2)` 分别按三个版本写一遍。文档里始终有两个 `shared`，落到文件里的字节却可以不同。
+上面六个字节用的是 V2。继续用同一条 posting `(doc_id=1, freq=2)` 对照三个版本，表中的字节数只算 `doc_id` 和 `freq`。
 
-| posting 格式 | 每个整块的文档数 | 尾块中的 `doc_id` 和 `freq` | `positions` 的存储方式 |
+| posting 格式 | 每个 full block 的文档数 | tail block 中的 `doc_id` 和 `freq` | `positions` 的存储方式 |
 |---|---:|---|---|
 | V1 | 128 | 两者各用固定 32 位。`(1, 2)` 的数据部分共 8 字节 | 按文档分别压缩和保存 |
-| V2 | 128 | `doc_id` 用差值，两者都用变长整数。`(1, 2)` 只需 `01 02` | 同一 token 的多个文档共享位置流，另存块偏移便于定位 |
-| V3 | 128 或 256 | 沿用变长差值尾块，另外支持更大的整块布局 | 同样支持共享位置流 |
+| V2 | 128 | `doc_id` 用差值，两者都用变长整数。`(1, 2)` 只需 `01 02` | 同一 token 的多个文档共享位置流，另存每个 posting block 对应的位置偏移 |
+| V3 | 128 或 256 | tail block 沿用差值和变长整数编码 | 同样支持共享位置流 |
 
-**看到 128 和 `varint_delta_v1`，仍然分不出是 V2 还是 V3。** 两种版本都允许这个组合。普通文本采用默认的 128 文档块时，新索引默认写 V2。选择 256 文档块时会写 V3，这种块用单独的跳块信息，省去了前面看到的 4 字节分数头。`code` tokenizer 也要求 V3，即便块长仍是 128。
+V2 和 V3 都支持 128 条的 full block，也都用 `varint_delta_v1` 编码 tail block。普通文本采用默认的 `posting_block_size=128` 时，新索引默认写 V2。设为 256 时会写 V3，读取端用单独存储的信息判断能否跳过一个 posting block，因此省去了前面看到的 4 字节 block max score。`code` tokenizer 也要求 V3，即便 `posting_block_size` 仍是 128。
 
-### 旧格式兼容性
+## 索引版本与 posting 版本
 
-**manifest 里缺少 `posting_format_version`** 时，v15 整理索引详情会按旧约定补值。索引版本为 0 或 1 时填 V1，2 时填 V2，3 时填 V3。如果详情已经显式写了 posting 版本，就保留那个值。
+本例索引的 `index_version` 和 `posting_format_version` 都是 2。前者描述索引的整体布局，后者描述 posting 的存储格式。
 
-**文件里缺少 `format_version`** 时，读取端还能看文件自己的布局。比如旧文件用 128 文档块，且写有共享位置流标记 `shared_stream_v2`，就按 V2 读。更早的文件若没有块长标记，块长取 128。如果也没有共享位置流或变长差值尾块的标记，就按 V1 读。这些是给早期文件准备的兼容规则。回到这张表，文件中明写着 `format_version=2`，读取端直接按 V2 解释那六个字节。
+| 位置 | 本例中的值 | 用途 |
+|---|---|---|
+| 表的 manifest（快照清单）中的索引条目 | `index_version = 2` | 判断读取端是否支持这份索引的整体布局 |
+| 同一条目的 FTS 详情 | `posting_format_version = 2` | 让查询规划器根据 posting 格式选择执行路径 |
+| `metadata.lance` 和 `part_1_invert.lance` 的文件元数据 | `format_version = 2` | 打开索引和读取 posting 文件时识别格式 |
+
+两个版本号可以不同。以列表元素为文档时，索引布局需要记录元素在行内的位置，因此 `index_version` 为 3，posting 仍然可以用 V2。早期按行建的索引如果使用 Arrow 词典，搭配 V1 或 V2 的 posting 时，`index_version` 为 0。
+
+### 版本兼容性
+
+- **索引布局检查。** 读取端先检查 `index_version`，超过支持上限的索引会从可用索引中排除。
+- **旧 manifest。** 如果 FTS 详情里缺少 `posting_format_version`，Lance 会按旧约定补值。`index_version` 为 0 或 1 时补 V1，为 2 时补 V2，为 3 时补 V3。
+- **旧文件。** 读取端优先用文件显式记录的 `format_version`。缺少该字段时，`posting_block_size=256` 对应 V3。容量为 128 时，只要文件带有位置布局、位置编码或变长 tail block 的标记，就按 V2 识别，否则按 V1。缺少 `posting_block_size` 时按 128 处理。
