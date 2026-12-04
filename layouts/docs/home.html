@@ -1,0 +1,9 @@
+{{ define "main" }}
+  {{ $notes := site.GetPage "/notes" }}
+  <div class="td-content">
+    {{ partial "page-title.html" $notes }}
+    {{ with $notes.Description }}<div class="lead">{{ . | markdownify }}</div>{{ end }}
+    {{ partial "content/render.html" $notes }}
+    {{ partial "section-index.html" $notes }}
+  </div>
+{{ end }}
