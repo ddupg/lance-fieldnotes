@@ -4,7 +4,7 @@
 
 ## 本地预览
 
-安装 Hugo `0.170.1` 后，在仓库根目录运行：
+安装 Hugo `0.171.0` 后，在仓库根目录运行：
 
 ```sh
 git submodule update --init
