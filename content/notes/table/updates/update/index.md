@@ -22,30 +22,7 @@ weight: 10
 
 ## 示例表 {#example}
 
-下面的示例都从这四行出发。每次调用 `fresh()` 都会写一张独立的临时表，方便对照。
-
-```python
-import tempfile
-from pathlib import Path
-
-import lance
-import pyarrow as pa
-
-base = pa.table({
-    "id": [10, 20, 30, 40],
-    "text": ["pear", "apple", "plum", "fig"],
-    "score": [60, 50, 80, 40],
-})
-root = tempfile.TemporaryDirectory()
-
-def fresh():
-    path = Path(tempfile.mkdtemp(dir=root.name)) / "fruit.lance"
-    return lance.write_dataset(base, str(path))
-
-def scores(ds):
-    rows = ds.to_table(columns=["id", "score"]).to_pylist()
-    return sorted((r["id"], r["score"]) for r in rows)
-```
+运行下文代码前，先执行[表目录与快照里的公共示例](../../structure/layout/#example)，得到 `base`、`fresh()` 和 `scores()`。每次调用 `fresh()` 都从同样四行开始。要把模型分数保存到另一列，见[加列与回填](../backfill/)。
 
 ## 条件更新
 
@@ -93,7 +70,7 @@ assert scores(ds) == [(10, 60), (20, 90), (30, 80), (40, 70), (50, 65)]
 
 如果只接受更高的分数，可以写 `when_matched_update_all("source.score > target.score")`。先按 `id` 匹配，再判断分数。已有的水果即使没有涨分，也不会变成待插入的新水果。
 
-## 增量回填与全量同步
+## 部分列与空值
 
 第二天，模型只重算了 apple 和 fig。这次 source 只有两列，连 `text` 都没带。
 
@@ -105,9 +82,19 @@ assert scores(ds) == [(10, 60), (20, 90), (30, 80), (40, 70)]
 assert sorted(ds.to_table()["text"].to_pylist()) == ["apple", "fig", "pear", "plum"]
 ```
 
-这里的 `update_all` 用 source 提供的列更新匹配行。**缺一列**表示保留原列，显式传入一列 `NULL` 则会尝试把对应值改成空值。
+这里的 `update_all` 用 source 提供的列更新匹配行。**缺一列**表示保留原列。如果要把 apple 的分数清空，需要显式提供 `score`，写入与目标列类型相同的空值。
 
-**缺一行**又是什么含义？比较下面两批都只包含 20、40 的输入。上面是一批补算结果，下面是一份完整名单，携带了这两行的全部字段。
+```python
+clear = pa.table({"id": [20], "score": pa.array([None], type=pa.int64())})
+ds.merge_insert("id").when_matched_update_all().execute(clear)
+assert scores(ds) == [(10, 60), (20, None), (30, 80), (40, 70)]
+```
+
+`pa.array([None])` 默认推断为 Arrow 的 `null` 类型，和原列的 `int64` 不匹配。这里把类型写全，才能表达「这一格的值为空」。原列还要允许空值。
+
+## 未匹配的行
+
+**缺一行**要看 source 代表的范围。下图两次都只收到 20 和 40。第一行表示一次增量回填，第二行表示用完整名单同步全表。
 
 ![同样只收到 id 20 和 40，增量回填会保留 10 和 30，完整同步带删除规则时会删除 10 和 30。](missing.excalidraw.svg)
 
@@ -125,15 +112,31 @@ snapshot = pa.table({
 assert scores(ds) == [(20, 90), (40, 70)]
 ```
 
-若只同步一个分区，还要用删除条件限制 target 的范围。仅仅过滤 source，范围外的旧行也会被判为未匹配。
+## 部分范围的同步
+
+假设这次名单只负责 `id < 30` 的范围，名单里只剩 apple。先把 source 限制为 apple，再把同一个范围写到删除条件里。
+
+```python
+ds = fresh()
+only_apple = snapshot.slice(0, 1)
+(ds.merge_insert("id")
+   .when_matched_update_all()
+   .when_not_matched_by_source_delete("id < 30")
+   .execute(only_apple))
+assert scores(ds) == [(20, 90), (30, 80), (40, 40)]
+```
+
+pear 和 plum 都没有出现在名单里。pear 的 `id = 10` 在同步范围内，所以删除。plum 的 `id = 30` 不在范围内，仍保留 80 分。只过滤 source 而省略删除条件，还会把 plum 和 fig 一起删掉。
+
+这个例子给的是完整的目标字段。`v15.0.0` [不支持](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance/src/dataset/write/merge_insert/job.rs#L1652-L1662)把前面只带 `id`、`score` 的部分列输入和删除未匹配旧行的动作直接组合。同步范围和输入 schema 都要事先明确。
 
 ## 相近的接口
 
 | 需求 | 接口 |
 |---|---|
-| 已知都是新行，直接追加 | `lance.write_dataset(..., mode="append")` |
-| 按条件删除已有行 | `ds.delete("score < 60")` |
-| 用已有列算出一列新的值 | `ds.add_columns({"passed": "score >= 60"})` |
+| 已知都是新行，[直接追加](../../io/write/) | `lance.write_dataset(..., mode="append")` |
+| 按条件[删除已有行](../../io/delete/) | `ds.delete("score < 60")` |
+| 用已有列[算出新列](../backfill/) | `ds.add_columns({"passed": "score >= 60"})` |
 | 按键把另一张表的新列接到原表上 | `ds.merge(..., left_on="id")` |
 | 按键改已有列，或按匹配结果增删行 | `ds.merge_insert("id")` |
 

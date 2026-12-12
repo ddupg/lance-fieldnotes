@@ -12,30 +12,21 @@ weight: 20
 
 左边写了六格，因为两行的 `id` 和 `text` 也得带上。右边写了四格，因为 pear 和 plum 的旧分数也得填进去。只数格子还看不出哪边更省，先看文件里发生了什么。
 
-## fragment 与行地址
+## 初始布局
 
-Lance 把表分成若干组行，每组叫一个 **fragment**。同一个 fragment 可以有多个文件，分别提供不同的列。把这些文件的第 2 行拼起来，就得到一条完整记录。
+把四行放在同一个 [fragment](../../structure/fragments/) 中，按 pear、apple、plum、fig 的顺序排列。物理行地址记成 `(fragment ID, 行偏移)`，偏移从 0 开始。apple 在 `(0, 1)`，fig 在 `(0, 3)`。
 
-假设四行最初都在 fragment 0。把物理行地址 `_rowaddr` 拆成两部分看，就像用页码和行号找一句话。
-
-| 业务 id | text | fragment 编号 | 行偏移（从 0 开始） |
-|---:|---|---:|---:|
-| 10 | pear | 0 | 0 |
-| 20 | apple | 0 | 1 |
-| 30 | plum | 0 | 2 |
-| 40 | fig | 0 | 3 |
-
-每次提交都会产生新的表版本。每个版本有一份 **manifest**（快照清单），记录这个版本用哪些 fragment 和文件。两个版本可以共用同一份旧文件。
+两种写法都要提交新版本。下面跟踪同一批输入 `{20: 90, 40: 70}`，对照新版本的 [manifest](../../structure/manifest/) 里哪些文件还在、哪些位置要跳过。
 
 ## 行重写
 
-`RewriteRows` 取出要更新的行，补齐没有修改的列，写出完整的新行。原来那两个位置在新版本里标记为已删除。
+`RewriteRows` 取出要更新的行，补齐没有修改的列，写出完整的新行。原来那两个位置在新版本里加入[删除向量](../../io/delete/)。
 
 ![原 fragment 0 中 id 20 和 40 的旧行被标记删除，新 fragment 1 保存两行新值。](rows.excalidraw.svg)
 
 图里每对数字都是 `id · score`，省略了同样写入新文件的 `text`。读新版本时，先在 fragment 0 看到 pear 和 plum，再到 fragment 1 看到 apple 和 fig。读旧版本仍能看到原来的四行。
 
-**apple 的业务 id 还是 20，地址却从 (0, 1) 变成了 (1, 0)。** 所以别把一次扫描拿到的物理地址当作长期业务编号。启用稳定行号的表还提供 `_rowid`，它可以在物理位置变化时保持不变。
+**apple 的业务 id 还是 20，地址却从 (0, 1) 变成了 (1, 0)。** 所以别把一次扫描拿到的物理地址当作长期业务编号。启用[稳定行 ID](../../io/row-id/)的表上，`_rowid` 可以在行搬家时保持不变。默认表也能读出 `_rowid`，但它和物理地址一起变。
 
 ## 列重写
 
@@ -49,7 +40,7 @@ Lance 把表分成若干组行，每组叫一个 **fragment**。同一个 fragme
 
 ## 文件对照
 
-沿用[上一篇的 `fresh()` 和 `scores()`](../update/#example)，在两张独立的表上对比。把地址的高 32 位和低 32 位拆开，就能读出 fragment 编号和行偏移。
+沿用[示例表里的 `fresh()` 和 `scores()`](../../structure/layout/#example)，在两张独立的表上对比。把地址的高 32 位和低 32 位拆开，就能读出 fragment 编号和行偏移。
 
 ```python
 patch = pa.table({"id": [20, 40], "score": [90, 70]})
@@ -104,9 +95,31 @@ for mode in ["rewrite_rows", "rewrite_columns"]:
 
 显式列重写适用于只更新匹配行的任务。source 要省略至少一个目标列，除匹配键外还要提供待更新列，且不能携带 Blob 字段。需要同时插入或删除时，不要强制这一模式。
 
-### 分布式列回填
+## 匹配索引的影响
 
-已经按 fragment 分工的任务可以用 [`fragment.update_columns()`](https://github.com/lance-format/lance/blob/v15.0.0/python/python/lance/fragment.py) 在每个 fragment 内按键对齐，没匹配上的位置保留旧值。它返回新的 fragment 元数据，**还需要由调用方统一提交**。同一个键有多条候选值时，应先按业务规则选好一条。
+下面只改变一个条件，是否给匹配键 `id` 建 BTree。两张表写入完全相同的 `patch`，都不指定 `write_mode`。
+
+```python
+for indexed in (False, True):
+    ds = fresh()
+    if indexed:
+        ds.create_scalar_index("id", "BTREE", name="by_id")
+    ds.merge_insert("id").when_matched_update_all().execute(patch)
+    layout = [[file.fields for file in f.metadata.files] for f in ds.get_fragments()]
+    print(indexed, layout)
+    assert scores(ds) == [(10, 60), (20, 90), (30, 80), (40, 70)]
+```
+
+| 匹配键 | `layout` | 哪些位置变了 |
+|---|---|---|
+| 无索引 | `[[[0, 1, 2]], [[0, 1, 2]]]` | 两条新行放到 fragment 1 |
+| 先建 BTree | `[[[0, 1, -2], [2]]]` | 在 fragment 0 里换掉分数列 |
+
+这个实验说明，**相同的 Python 更新语句不保证相同的文件布局**。这里索引建在查找用的 `id` 上。若另有索引建在被修改的 `score` 上，还要考虑它的[覆盖范围](../../io/indices/)怎样变化。
+
+## 分布式列回填
+
+已经按 fragment 分工的任务可以用 [`fragment.update_columns()`](https://github.com/lance-format/lance/blob/v15.0.0/python/python/lance/fragment.py) 在每个 fragment 内按键对齐，没匹配上的位置保留旧值。它默认返回新的 fragment 元数据和修改过的字段编号，**还需要由调用方[统一提交](../../versions/commit/)**。同一个键有多条候选值时，应先按业务规则选好一条。
 
 如果计算昂贵的向量只差零星几个位置，重写整行会带上其他大列，重写整列又要复制大量已有向量。下一篇的 [Data Overlay](../data-overlay/) 尝试把写入范围缩到真正改动的单元格。
 

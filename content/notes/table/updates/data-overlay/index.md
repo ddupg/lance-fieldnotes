@@ -28,9 +28,11 @@ weight: 30
 2. 它是从左往右数的第二个 1。
 3. 取补丁里的第二个值，得到 70。
 
-数到这里一共遇到多少个 1，叫作 **rank**。这样文件里就可以省掉单独一列行地址。被删除的位置仍参与偏移编号，其他行不会因此挪动。
+表格式把当前偏移**之前**有多少个 1 叫作 **rank**，用它作为从 0 开始的补丁位置。偏移 1 之前没有 1，取 `values[0] = 90`。偏移 3 之前有一个 1，取 `values[1] = 70`。这样文件里就可以省掉单独一列行地址。
 
-更新多列时，如果每列都改相同的行，就能共享一张位图，称为 **dense**。如果 `score` 改偏移 1、3，`text` 只改偏移 2，每列各记一张位图，称为 **sparse**。这里的区别在于各列有没有共用同一组位置。
+读 [Rust 实现](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/overlay.rs#L182-L192)时会看到 `coverage.rank(offset) - 1`。这是因为 Roaring 位图的 `rank` 把当前位置也算了进去。代码先检查这个位置确实被覆盖，再减去当前位置的 1。
+
+更新多列时，如果每列都改相同的行，就能共享一张位图，称为 **dense**。如果 `score` 改偏移 1、3，`text` 只改偏移 2，每列各记一张位图，称为 **sparse**。这里的区别在于各列有没有共用同一组位置。哪怕一百万行只改两行，只要各列改的是同两行，仍然是 dense。[这一版的写入器](https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/overlay/writer.rs#L351-L423)在结束写入时比较各字段的覆盖范围，选择对应的表示。
 
 ## 多个版本
 
@@ -44,11 +46,11 @@ weight: 30
 - fig 在版本 3 没有新值，继续读版本 2，得到 70。
 - pear 和 plum 一直没有改过，仍然读原文件。
 
-先看行是否已删除。已删除的行不会因为补丁里还有值就重新出现。对仍可见的行，覆盖顺序由实际提交版本 `committed_version` 决定。同一版本里覆盖同一格时，fragment 列表中靠后的补丁优先。
+[删除向量](../../io/delete/)对最终结果的优先级高于补丁。已删除的位置仍参与位图编号，但行不会因为补丁里还有值就重新出现。对仍可见的行，覆盖顺序由实际提交版本 `committed_version` 决定。同一版本里覆盖同一格时，同一个 fragment 的 `overlays` 列表中靠后的补丁优先。
 
 ## 索引与新值
 
-回到**版本 2**，此时 apple 的分数是 90。假设版本 1 已经为 `score` 建过索引，索引里记着 apple 得了 50 分。
+单独看第一次调分，假设在写入补丁前已经为 `score` 建好[标量索引](../../io/indices/)。索引里记着 apple 得了 50 分，读者通过补丁读到的却是 90。
 
 ![查 50 时旧索引错误命中 id 20，查 90 时旧索引没有命中。两次都要用新分数重新判断。](index.excalidraw.svg)
 
@@ -58,7 +60,7 @@ weight: 30
 
 ### 提交顺序
 
-判断索引见没见过这次更新，需要比较两个版本。
+再换一种顺序，建索引和更新分数的任务同时开始。判断索引是否包含新值，需要比较两个版本。
 
 | 时刻 | 发生的事 |
 |---|---|
@@ -70,7 +72,7 @@ weight: 30
 
 ## 回填示例
 
-下面只在临时表里试验。沿用[第一篇示例表里的 `fresh()` 和 `scores()`](../update/#example)，先从同一个版本取回行地址，再把新分数按地址升序写入。示例只读四行，实际任务可以在筛选待计算行时顺带保留地址。
+`fragment.write_overlay()` 是 Python 内部接口，下面只在独立进程的临时表里试验。沿用[示例表里的 `fresh()` 和 `scores()`](../../structure/layout/#example)，先从同一个版本取回行地址，再把新分数按地址升序写入。示例只读四行，实际任务可以在筛选待计算行时顺带保留地址。
 
 ```python
 import os
@@ -95,7 +97,31 @@ assert scores(ds) == [(10, 60), (20, 90), (30, 80), (40, 70)]
 
 `finish()` 只把补丁文件写好，`commit` 才让新版本的读者看见它。若其他任务已经重写了这个 fragment，不能直接把旧地址套到新表上。
 
-这个环境变量只让当前进程选择使用实验能力。带 Overlay 的表版本会设置功能标记 64，不支持该标记的读写端会拒绝打开相应版本。升级写入端之前，还要核对所有消费端。
+发布构建检查这个环境变量是否存在，调试构建默认开启。这个开关只影响当前进程。带 Overlay 的表版本会设置功能标记 64，不支持该标记的读写端会拒绝打开相应版本。升级写入端之前，还要核对所有消费端。
+
+## 索引查询验证
+
+把上面的实验重复一次。这次版本 1 建表，版本 2 建好分数索引，版本 3 再发布补丁。让查询分别走默认路径和禁用标量索引的路径，检查旧值和新值。
+
+```python
+ds = fresh()
+ds.create_scalar_index("score", "BTREE", name="fruit_score")
+fragment = ds.get_fragment(0)
+with fragment.write_overlay(["score"]) as writer:
+    writer.write_batch(pa.table({
+        "_rowaddr": pa.array([1, 3], type=pa.uint64()),
+        "score": [90, 70],
+    }))
+    op = lance.LanceOperation.DataOverlay([writer.finish()])
+ds = lance.LanceDataset.commit(ds, op, read_version=ds.version)
+for indexed in (True, False):
+    for score, ids in [(50, []), (90, [20])]:
+        result = ds.to_table(columns=["id"], filter=f"score = {score}",
+                             use_scalar_index=indexed)
+        assert result["id"].to_pylist() == ids
+```
+
+这里直接写 1、3，只因为这张新表只有 fragment 0，建索引也没搬动原来的行。换到其他 fragment，需要从相同快照取得完整的[行地址](../../io/row-id/)。每个字段的偏移要在所有批次中严格递增，否则按 rank 取出的值就会和位置错开。
 
 ## 读取与维护
 
@@ -117,7 +143,7 @@ assert scores(ds) == [(10, 60), (20, 90), (30, 80), (40, 70)]
 
 这些数字说明两种读法付出的代价不同。它们来自早期原型，不能用来预测当前版本在对象存储上的延迟。
 
-把补丁里的最新值写回基础数据，可以减少读取时的拼接工作。这个过程叫 **compaction**。v15.0.0 的默认规划器在执行 compaction 时，会把超过 10 份 Overlay 的 fragment 列为单独完整重写的候选。写到第 11 份并不会自动启动后台任务。
+把补丁里的最新值写回基础数据，可以减少读取时的拼接工作。这个过程叫 [compaction](../../maintenance/compaction/)。v15.0.0 的默认规划器在执行 compaction 时，会把超过 10 份 Overlay 的 fragment 列为单独完整重写的候选。写到第 11 份并不会自动启动后台任务。
 
 还有另一笔账。即使新分数已经写回基础文件，旧索引里依然可能是 50。去掉补丁时，系统必须同时处理过期的索引覆盖，否则读者连哪几行需要复查都不知道。[索引合并时刷新部分标量索引](https://github.com/lance-format/lance/pull/9941)就是为了解决这一类问题。
 
